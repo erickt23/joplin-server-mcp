@@ -800,6 +800,318 @@ def joplin_ping() -> str:
 
 
 # =============================================================================
+# Patch primitives: surgical edits without full-body replacement
+# =============================================================================
+#
+# joplin_update_note rewrites the entire note body on every call. Any caller
+# bug -- stale fetched state, shell-substitution corruption, transport-layer
+# truncation of the inlined body -- wipes history. The tools below let a caller
+# express an edit as a section-scoped append/replace or a list of unique
+# search/replace operations, so the rest of the note is never serialized
+# through the caller and structurally cannot be lost.
+#
+# All three primitives:
+#   - fetch the current body via api.get_note
+#   - compute the new body deterministically in Python
+#   - issue exactly one api.modify_note call with the new body
+#   - share the same {"success": True, ...} / {"error": ...} envelope
+# They are NOT atomic against concurrent edits; the search/replace operations
+# in joplin_apply_patch each require a unique-match precondition that detects
+# the common stale-context cases at validation time.
+
+
+class PatchOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    search: str = Field(
+        ...,
+        description="Exact substring to find in the note body. Must occur exactly once.",
+        min_length=1,
+    )
+    replace: str = Field(
+        default="",
+        description="Replacement text. Empty string deletes the search match.",
+    )
+
+
+class AppendToSectionInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    note_id: str = Field(..., description="The ID of the note to update")
+    section_heading: str = Field(
+        ...,
+        description="Heading text to locate, e.g. 'Done (recent)'. Matched against a Markdown heading line of the given level.",
+        min_length=1,
+    )
+    content: str = Field(
+        ...,
+        description="Text to insert into the section. A trailing newline is added if missing.",
+        min_length=1,
+    )
+    heading_level: int = Field(
+        default=2,
+        description="Markdown heading level to match (1-6). Default 2 (## Heading).",
+        ge=1,
+        le=6,
+    )
+    position: str = Field(
+        default="bottom",
+        description="'top' inserts immediately after the heading line, 'bottom' inserts at the end of the section.",
+        pattern=r"^(top|bottom)$",
+    )
+
+
+class ReplaceSectionInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    note_id: str = Field(..., description="The ID of the note to update")
+    section_heading: str = Field(..., description="Heading text to locate", min_length=1)
+    new_content: str = Field(
+        ...,
+        description="Replacement body for the section. The heading line itself is preserved.",
+    )
+    heading_level: int = Field(default=2, ge=1, le=6)
+
+
+class ApplyPatchInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: str = Field(..., description="The ID of the note to update")
+    operations: List[PatchOperation] = Field(
+        ...,
+        description="Ordered list of search/replace operations. Each search string must occur exactly once in the current body. All operations are validated before any write; if any fails, no write occurs.",
+        min_length=1,
+    )
+
+
+def _find_heading_line(body: str, heading: str, level: int) -> int:
+    """Return the line index of the unique heading line, or raise.
+
+    Match is: a line whose content (after stripping the leading '#' * level + space)
+    equals `heading` after stripping surrounding whitespace.
+    """
+    prefix = "#" * level + " "
+    matches = []
+    for i, line in enumerate(body.splitlines()):
+        if line.startswith(prefix):
+            text = line[len(prefix):].strip()
+            if text == heading.strip():
+                matches.append(i)
+    if not matches:
+        raise LookupError(json.dumps({
+            "error": "section_not_found",
+            "details": {"heading": heading, "heading_level": level},
+        }, indent=2))
+    if len(matches) > 1:
+        raise LookupError(json.dumps({
+            "error": "section_ambiguous",
+            "details": {
+                "heading": heading,
+                "heading_level": level,
+                "match_lines": [m + 1 for m in matches],  # 1-indexed for humans
+            },
+        }, indent=2))
+    return matches[0]
+
+
+def _section_end_line(body: str, heading_line_idx: int, level: int) -> int:
+    """Return the line index just past the end of the section started at heading_line_idx.
+
+    A section ends at the next Markdown heading of equal-or-higher level (i.e.
+    fewer-or-equal '#' characters), or at end-of-file.
+    """
+    lines = body.splitlines(keepends=False)
+    for i in range(heading_line_idx + 1, len(lines)):
+        line = lines[i]
+        # Match any heading of level 1..`level`
+        for L in range(1, level + 1):
+            p = "#" * L + " "
+            if line.startswith(p):
+                return i
+    return len(lines)
+
+
+@mcp.tool(
+    name="joplin_append_to_section",
+    annotations={
+        "title": "Append content to a section of a Joplin note",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+    }
+)
+def joplin_append_to_section(params: AppendToSectionInput) -> str:
+    """Append text to a named section of a note without rewriting the rest.
+
+    Locates the unique '#'*level + section_heading line in the current body,
+    inserts `content` at the top or bottom of that section (delimited by the
+    next equal-or-higher heading), and writes the result back via modify_note.
+
+    Returns:
+        JSON with success / error envelope.
+    """
+    try:
+        with _with_lock() as api:
+            note = api.get_note(params.note_id)
+            body = note.body or ""
+            try:
+                head_idx = _find_heading_line(body, params.section_heading, params.heading_level)
+            except LookupError as e:
+                return str(e)
+            end_idx = _section_end_line(body, head_idx, params.heading_level)
+
+            lines = body.splitlines(keepends=False)
+            insert_text = params.content
+            if not insert_text.endswith("\n"):
+                insert_text += "\n"
+            insert_block = insert_text.rstrip("\n").split("\n")
+
+            if params.position == "top":
+                # Skip a single blank line immediately after the heading if present,
+                # then insert; ensures a blank line separates heading from inserted block.
+                ins = head_idx + 1
+                if ins < len(lines) and lines[ins].strip() == "":
+                    ins += 1
+                new_lines = lines[:ins] + insert_block + [""] + lines[ins:]
+            else:  # bottom
+                # Trim trailing blank lines inside the section, then append, then re-pad.
+                e = end_idx
+                while e > head_idx + 1 and lines[e - 1].strip() == "":
+                    e -= 1
+                new_lines = lines[:e] + [""] + insert_block + [""] + lines[end_idx:]
+
+            new_body = "\n".join(new_lines)
+            # Preserve original trailing newline state
+            if body.endswith("\n") and not new_body.endswith("\n"):
+                new_body += "\n"
+
+            api.modify_note(params.note_id, body=new_body)
+            return json.dumps({
+                "success": True,
+                "note_id": params.note_id,
+                "section_heading": params.section_heading,
+                "position": params.position,
+                "appended_chars": len(params.content),
+                "body_chars_before": len(body),
+                "body_chars_after": len(new_body),
+                "message": "Section appended successfully",
+            }, indent=2)
+    except Exception as e:
+        return json.dumps({"error": str(e)}, indent=2)
+
+
+@mcp.tool(
+    name="joplin_replace_section",
+    annotations={
+        "title": "Replace the body of a named section of a Joplin note",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+    }
+)
+def joplin_replace_section(params: ReplaceSectionInput) -> str:
+    """Replace everything between a heading and the next equal-or-higher heading.
+
+    The heading line itself is preserved. Sibling sections are not touched.
+
+    Returns:
+        JSON with success / error envelope.
+    """
+    try:
+        with _with_lock() as api:
+            note = api.get_note(params.note_id)
+            body = note.body or ""
+            try:
+                head_idx = _find_heading_line(body, params.section_heading, params.heading_level)
+            except LookupError as e:
+                return str(e)
+            end_idx = _section_end_line(body, head_idx, params.heading_level)
+
+            lines = body.splitlines(keepends=False)
+            new_block = params.new_content.rstrip("\n").split("\n") if params.new_content else []
+            # Pad: blank line after heading, blank line before next section (if not EOF)
+            new_section = [lines[head_idx], ""] + new_block
+            if end_idx < len(lines):
+                new_section += [""]
+
+            new_lines = lines[:head_idx] + new_section + lines[end_idx:]
+            new_body = "\n".join(new_lines)
+            if body.endswith("\n") and not new_body.endswith("\n"):
+                new_body += "\n"
+
+            api.modify_note(params.note_id, body=new_body)
+            return json.dumps({
+                "success": True,
+                "note_id": params.note_id,
+                "section_heading": params.section_heading,
+                "body_chars_before": len(body),
+                "body_chars_after": len(new_body),
+                "message": "Section replaced successfully",
+            }, indent=2)
+    except Exception as e:
+        return json.dumps({"error": str(e)}, indent=2)
+
+
+@mcp.tool(
+    name="joplin_apply_patch",
+    annotations={
+        "title": "Apply a list of unique search/replace operations to a Joplin note",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+    }
+)
+def joplin_apply_patch(params: ApplyPatchInput) -> str:
+    """Apply ordered search/replace operations atomically.
+
+    Each operation's `search` string must occur exactly once in the body at the
+    time it is applied. Operations are applied in order, so an earlier
+    replacement can create context for a later search. If any operation fails
+    (search_not_found or search_not_unique), no write occurs.
+
+    Returns:
+        JSON with success / error envelope.
+    """
+    try:
+        with _with_lock() as api:
+            note = api.get_note(params.note_id)
+            body = note.body or ""
+            original_len = len(body)
+
+            new_body = body
+            for idx, op in enumerate(params.operations):
+                count = new_body.count(op.search)
+                if count == 0:
+                    return json.dumps({
+                        "error": "search_not_found",
+                        "details": {
+                            "op_index": idx,
+                            "search_preview": op.search[:80],
+                            "search_len": len(op.search),
+                        },
+                    }, indent=2)
+                if count > 1:
+                    return json.dumps({
+                        "error": "search_not_unique",
+                        "details": {
+                            "op_index": idx,
+                            "search_preview": op.search[:80],
+                            "match_count": count,
+                        },
+                    }, indent=2)
+                new_body = new_body.replace(op.search, op.replace, 1)
+
+            api.modify_note(params.note_id, body=new_body)
+            return json.dumps({
+                "success": True,
+                "note_id": params.note_id,
+                "operations_applied": len(params.operations),
+                "body_chars_before": original_len,
+                "body_chars_after": len(new_body),
+                "message": "Patch applied successfully",
+            }, indent=2)
+    except Exception as e:
+        return json.dumps({"error": str(e)}, indent=2)
+
+
+# =============================================================================
 # Entry Point
 # =============================================================================
 
